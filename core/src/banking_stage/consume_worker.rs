@@ -187,18 +187,22 @@ pub(crate) mod external {
             },
         },
         agave_scheduler_bindings::{
-            MAX_TRANSACTIONS_PER_MESSAGE, PackToWorkerMessage, SharablePubkeys,
-            TransactionResponseRegion, WorkerToPackMessage,
-            pack_message_flags::{self, check_flags, execution_flags},
+            MAX_ALLOCATION_SIZE, MAX_TRANSACTIONS_PER_MESSAGE, PackToWorkerMessage,
+            SharableAccountData, SharablePubkeys, TransactionResponseRegion, WorkerToPackMessage,
+            pack_message_flags::{self, check_flags, execution_flags, read_flags},
             processed_codes,
             worker_message_types::{
-                CheckResponse, ExecutionResponse, fee_payer_balance_flags, not_included_reasons,
-                parsing_and_sanitization_flags, resolve_flags, status_check_flags,
+                CheckResponse, ExecutionResponse, ReadResponse, fee_payer_balance_flags,
+                not_included_reasons, parsing_and_sanitization_flags, read_results, resolve_flags,
+                status_check_flags,
             },
         },
         agave_scheduling_utils::{
             error::transaction_error_to_not_included_reason,
-            responses_region::{allocate_check_response_region, execution_responses_from_iter},
+            responses_region::{
+                allocate_check_response_region, allocate_read_response_region,
+                execution_responses_from_iter,
+            },
             transaction_ptr::{TransactionPtr, TransactionPtrBatch},
         },
         agave_transaction_view::{
@@ -354,6 +358,8 @@ pub(crate) mod external {
 
             if message.flags & pack_message_flags::EXECUTE != 0 {
                 self.execute_batch(message, should_drain_executes)
+            } else if message.flags & pack_message_flags::READ != 0 {
+                self.read_account_batch(message).map(|()| false)
             } else {
                 self.check_batch(message).map(|()| false)
             }
@@ -540,6 +546,105 @@ pub(crate) mod external {
                 batch: message.batch,
                 processed_code: agave_scheduler_bindings::processed_codes::PROCESSED,
                 responses,
+            };
+
+            self.sender
+                .try_write(response)
+                .map_err(|_| ExternalConsumeWorkerError::SenderDisconnected)?;
+
+            Ok(())
+        }
+
+        fn read_account_batch(
+            &mut self,
+            message: &PackToWorkerMessage,
+        ) -> Result<(), ExternalConsumeWorkerError> {
+            let BankPair { working_bank, .. } = self.sharable_banks.load();
+
+            if working_bank.slot() > message.max_working_slot {
+                return self.return_unprocessed_message(
+                    message,
+                    processed_codes::MAX_WORKING_SLOT_EXCEEDED,
+                );
+            }
+
+            // SAFETY: Assumption that external scheduler does not pass messages with batch regions
+            //         not pointing to valid regions in the allocator.
+            let batch: TransactionPtrBatch<'_> = unsafe {
+                TransactionPtrBatch::from_sharable_transaction_batch_region(
+                    &message.batch,
+                    &self.allocator,
+                )
+            };
+
+            // Allocate space for all responses.
+            let (responses_ptr, responses_region) = allocate_read_response_region(
+                &self.allocator,
+                usize::from(message.batch.num_transactions),
+            )
+            .ok_or(ExternalConsumeWorkerError::AllocationFailure)?;
+
+            // SAFETY: responses_ptr is sufficiently sized and aligned.
+            let responses = unsafe {
+                core::slice::from_raw_parts_mut(
+                    responses_ptr.as_ptr(),
+                    usize::from(message.batch.num_transactions),
+                )
+            };
+
+            let load_data = message.flags & read_flags::LOAD_DATA != 0;
+            for ((transaction_ptr, _), response) in batch.iter().zip(responses) {
+                // SAFETY: READ batch entries are 32-byte pubkeys per the
+                // scheduler-bindings protocol.
+                let pubkey = unsafe { transaction_ptr.as_pubkey() };
+                let Some(account) = working_bank.get_account(pubkey) else {
+                    // All other fields are undefined per the response contract.
+                    response.read_result = read_results::ACCOUNT_NOT_FOUND;
+                    continue;
+                };
+
+                response.read_result = read_results::SUCCESS;
+                response.executable = u8::from(account.executable());
+                response.lamports = account.lamports();
+                response.owner = account.owner().to_bytes();
+
+                // `response.data` is only defined when LOAD_DATA is set.
+                if load_data {
+                    let data = account.data();
+                    response.data = if data.is_empty() {
+                        SharableAccountData {
+                            offset: 0,
+                            length: 0,
+                        }
+                    } else {
+                        // Clip to the per-allocation cap. Oversized account
+                        // data is delivered as a prefix slice.
+                        let copy_len = data.len().min(MAX_ALLOCATION_SIZE as usize);
+                        let data_ptr = self
+                            .allocator
+                            .allocate(copy_len as u32)
+                            .ok_or(ExternalConsumeWorkerError::AllocationFailure)?;
+                        // SAFETY: `data_ptr` was just allocated with `copy_len` bytes.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data.as_ptr(),
+                                data_ptr.as_ptr(),
+                                copy_len,
+                            );
+                        }
+                        SharableAccountData {
+                            // SAFETY: `data_ptr` was allocated by `self.allocator`.
+                            offset: unsafe { self.allocator.offset(data_ptr) },
+                            length: copy_len as u32,
+                        }
+                    };
+                }
+            }
+
+            let response = WorkerToPackMessage {
+                batch: message.batch,
+                processed_code: processed_codes::PROCESSED,
+                responses: responses_region,
             };
 
             self.sender
@@ -1048,6 +1153,10 @@ pub(crate) mod external {
                     | execution_flags::ALL_OR_NOTHING;
 
                 flags & !ALLOWED_EXECUTE_FLAGS == 0
+            } else if flags & pack_message_flags::READ != 0 {
+                const ALLOWED_READ_FLAGS: u16 = pack_message_flags::READ | read_flags::LOAD_DATA;
+
+                flags & !ALLOWED_READ_FLAGS == 0
             } else {
                 const ALLOWED_CHECK_BITS: u16 = pack_message_flags::CHECK
                     | check_flags::STATUS_CHECKS
@@ -1110,7 +1219,7 @@ pub(crate) mod external {
             agave_scheduler_bindings::{SharableTransactionBatchRegion, worker_message_types},
             agave_scheduling_utils::{
                 handshake::{ClientLogon, client, server::Server},
-                responses_region::{CheckResponsesPtr, ExecutionResponsesPtr},
+                responses_region::{CheckResponsesPtr, ExecutionResponsesPtr, ReadResponsesPtr},
             },
             crossbeam_channel::unbounded,
             solana_account::AccountSharedData,
@@ -1223,6 +1332,32 @@ pub(crate) mod external {
                     let decoded = responses.iter().copied().collect();
                     responses.free(&self.allocator);
                     decoded
+                }
+            }
+
+            fn read_responses(&self, region: &TransactionResponseRegion) -> Vec<ReadResponse> {
+                assert_eq!(region.tag, worker_message_types::READ_RESPONSE);
+                unsafe {
+                    // SAFETY: `region` was produced by this worker using the same shared
+                    // allocator, and the tag assertion above guarantees the pointed-to
+                    // allocation contains `ReadResponse` values.
+                    let responses =
+                        ReadResponsesPtr::from_transaction_response_region(region, &self.allocator);
+                    let decoded = responses.iter().copied().collect();
+                    responses.free(&self.allocator);
+                    decoded
+                }
+            }
+
+            fn take_account_data(&self, data: &SharableAccountData) -> Vec<u8> {
+                unsafe {
+                    // SAFETY: `data.offset` was produced by this worker using the same
+                    // shared allocator, and `data.length` is the allocation size.
+                    let ptr = self.allocator.ptr_from_offset(data.offset);
+                    let bytes =
+                        core::slice::from_raw_parts(ptr.as_ptr(), data.length as usize).to_vec();
+                    self.allocator.free(ptr);
+                    bytes
                 }
             }
 
@@ -1418,7 +1553,23 @@ pub(crate) mod external {
             ));
             assert!(!ExternalWorker::validate_message_flags(
                 pack_message_flags::CHECK
-            ))
+            ));
+
+            // Read flags
+            assert!(ExternalWorker::validate_message_flags(
+                pack_message_flags::READ
+            ));
+            assert!(ExternalWorker::validate_message_flags(
+                pack_message_flags::READ | read_flags::LOAD_DATA
+            ));
+            // Invalid read flag
+            assert!(!ExternalWorker::validate_message_flags(
+                pack_message_flags::READ | (1 << 15)
+            ));
+            // READ must not combine with CHECK/EXECUTE sub-flags.
+            assert!(!ExternalWorker::validate_message_flags(
+                pack_message_flags::READ | check_flags::STATUS_CHECKS
+            ));
         }
 
         #[test]
@@ -2004,6 +2155,124 @@ pub(crate) mod external {
             assert_eq!(responses[0].resolution_slot, test_frame.bank.slot());
             assert_eq!(responses[0].resolved_pubkeys.num_pubkeys, 0);
             assert_eq!(responses[0].min_alt_deactivation_slot, u64::MAX);
+
+            test_frame.free_batch(batch);
+        }
+
+        #[test]
+        fn test_run_read_happy_path() {
+            let mut test_frame = setup_external_test_frame();
+
+            let present = Pubkey::new_unique();
+            let missing = Pubkey::new_unique();
+            let data = vec![7u8; 128];
+            let account = AccountSharedData::new_data(10, &data, &Pubkey::new_unique()).unwrap();
+            test_frame.bank.store_account(&present, &account);
+
+            let batch = test_frame
+                .allocate_batch(&[present.to_bytes().to_vec(), missing.to_bytes().to_vec()]);
+            test_frame.send_message(PackToWorkerMessage {
+                flags: pack_message_flags::READ | read_flags::LOAD_DATA,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            });
+            test_frame.iterate().unwrap();
+            let response = test_frame.recv_response();
+            assert_eq!(response.processed_code, processed_codes::PROCESSED);
+            let responses = test_frame.read_responses(&response.responses);
+            assert_eq!(responses.len(), 2);
+
+            assert_eq!(responses[0].read_result, read_results::SUCCESS);
+            assert_eq!(responses[0].lamports, account.lamports());
+            assert_eq!(responses[0].executable, u8::from(account.executable()));
+            assert_eq!(responses[0].owner, account.owner().to_bytes());
+            assert_eq!(responses[0].data.length as usize, account.data().len());
+            let returned = test_frame.take_account_data(&responses[0].data);
+            assert_eq!(&returned, account.data());
+
+            // Only `read_result` is defined when the account is missing.
+            assert_eq!(responses[1].read_result, read_results::ACCOUNT_NOT_FOUND);
+
+            test_frame.free_batch(batch);
+        }
+
+        #[test]
+        fn test_run_read_without_load_data() {
+            let mut test_frame = setup_external_test_frame();
+
+            let pubkey = Pubkey::new_unique();
+            let account = AccountSharedData::new(123, 0, &Pubkey::new_unique());
+            test_frame.bank.store_account(&pubkey, &account);
+
+            let batch = test_frame.allocate_batch(&[pubkey.to_bytes().to_vec()]);
+            test_frame.send_message(PackToWorkerMessage {
+                flags: pack_message_flags::READ,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            });
+            test_frame.iterate().unwrap();
+            let response = test_frame.recv_response();
+            assert_eq!(response.processed_code, processed_codes::PROCESSED);
+            let responses = test_frame.read_responses(&response.responses);
+            assert_eq!(responses.len(), 1);
+            // `data` is undefined without LOAD_DATA; do not assert on it.
+            assert_eq!(responses[0].read_result, read_results::SUCCESS);
+            assert_eq!(responses[0].lamports, account.lamports());
+            assert_eq!(responses[0].executable, u8::from(account.executable()));
+            assert_eq!(responses[0].owner, account.owner().to_bytes());
+
+            test_frame.free_batch(batch);
+        }
+
+        #[test]
+        fn test_run_read_load_data_clamps_oversize() {
+            let mut test_frame = setup_external_test_frame();
+
+            let pubkey = Pubkey::new_unique();
+            // 2x the per-allocation cap so we exercise clamping.
+            let oversize = vec![9u8; MAX_ALLOCATION_SIZE as usize * 2];
+            let mut account = AccountSharedData::new(10, oversize.len(), &Pubkey::new_unique());
+            account.set_data_from_slice(&oversize);
+            test_frame.bank.store_account(&pubkey, &account);
+
+            let batch = test_frame.allocate_batch(&[pubkey.to_bytes().to_vec()]);
+            test_frame.send_message(PackToWorkerMessage {
+                flags: pack_message_flags::READ | read_flags::LOAD_DATA,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            });
+            test_frame.iterate().unwrap();
+            let response = test_frame.recv_response();
+            assert_eq!(response.processed_code, processed_codes::PROCESSED);
+            let responses = test_frame.read_responses(&response.responses);
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0].read_result, read_results::SUCCESS);
+            assert_eq!(responses[0].data.length, MAX_ALLOCATION_SIZE);
+            let returned = test_frame.take_account_data(&responses[0].data);
+            assert_eq!(returned.len(), MAX_ALLOCATION_SIZE as usize);
+            assert!(returned.iter().all(|&b| b == 9));
+
+            test_frame.free_batch(batch);
+        }
+
+        #[test]
+        fn test_run_read_max_working_slot_exceeded() {
+            let mut test_frame = setup_external_test_frame();
+            let batch = test_frame.allocate_batch(&[Pubkey::new_unique().to_bytes().to_vec()]);
+
+            test_frame.send_message(PackToWorkerMessage {
+                flags: pack_message_flags::READ,
+                max_working_slot: test_frame.bank.slot() - 1,
+                batch: batch.region,
+            });
+            test_frame.iterate().unwrap();
+            let response = test_frame.recv_response();
+            assert_eq!(
+                response.processed_code,
+                processed_codes::MAX_WORKING_SLOT_EXCEEDED
+            );
+            assert_eq!(response.responses.num_transaction_responses, 0);
+            assert_eq!(response.responses.transaction_responses_offset, 0);
 
             test_frame.free_batch(batch);
         }
